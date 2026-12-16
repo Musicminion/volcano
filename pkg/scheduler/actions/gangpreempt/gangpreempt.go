@@ -223,9 +223,7 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 	if len(bundles) == 0 {
 		return nil
 	}
-	utils.SortBundlesForPreempt(bundles, jobNeed, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
-	})
+	utils.SortBundlesForPreempt(bundles, jobNeed, victimJobLessFn(ssn))
 
 	evictCtx := &api.EvictionContext{
 		Kind:      api.EvictionKindGangPreempt,
@@ -245,9 +243,7 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 	if len(valid) == 0 {
 		return nil
 	}
-	utils.SortBundlesForPreempt(valid, jobNeed, func(l, r *api.JobInfo) bool {
-		return !ssn.JobOrderFn(l, r)
-	})
+	utils.SortBundlesForPreempt(valid, jobNeed, victimJobLessFn(ssn))
 	selected := make([]*utils.Bundle, 0, len(valid))
 	for _, bundle := range valid {
 		if bundle.Type == utils.BundleWhole && !gp.allowWholeBundle {
@@ -256,4 +252,15 @@ func (gp *Action) selectDomainBundles(ssn *framework.Session, preemptorJob *api.
 		selected = append(selected, bundle)
 	}
 	return selected
+}
+
+// victimJobLessFn orders victim jobs by reversing the enabled JobOrder plugins:
+// the job that would be scheduled last is evicted first. Jobs that the plugins
+// consider equal are left unordered, so SortBundlesForPreempt can rank their
+// bundles by ROI. ssn.JobOrderFn is not used because it breaks ties by
+// CreationTimestamp and UID, which would always decide before ROI is reached.
+func victimJobLessFn(ssn *framework.Session) func(l, r *api.JobInfo) bool {
+	return func(l, r *api.JobInfo) bool {
+		return ssn.JobOrderCompareFn(l, r) > 0
+	}
 }

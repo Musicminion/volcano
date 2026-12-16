@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -397,6 +398,116 @@ func TestSelectDomainVictims_PDBProtectedMembers(t *testing.T) {
 			}
 			sort.Strings(got)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestSelectDomainBundles_VictimJobOrderTiesFallThroughToROI covers
+// https://github.com/volcano-sh/volcano/issues/6452: when the enabled JobOrder
+// plugins consider two victim jobs equal, the bundle ROI has to decide which
+// one is evicted first instead of the JobOrderFn CreationTimestamp/UID
+// fallback.
+func TestSelectDomainBundles_VictimJobOrderTiesFallThroughToROI(t *testing.T) {
+	// Smaller jobs are scheduled first, so victims are taken from the larger
+	// ones first, even though their bundles have the lower ROI here.
+	smallerJobFirst := func(l, r interface{}) int {
+		lv, rv := l.(*api.JobInfo), r.(*api.JobInfo)
+		lr, rr := lv.TotalRequest.MilliCPU, rv.TotalRequest.MilliCPU
+		switch {
+		case lr < rr:
+			return -1
+		case lr > rr:
+			return 1
+		}
+		return 0
+	}
+
+	tests := []struct {
+		name      string
+		jobOrder  api.CompareFn
+		wantFirst api.JobID
+	}{
+		{
+			// The bundle of "ns/big" frees 8 CPUs for a 4 CPU need (ROI 0.5),
+			// the bundle of "ns/exact" frees exactly 4 CPUs (ROI 1.0). "ns/big"
+			// was created later, which must not win over the higher ROI.
+			name:      "no JobOrder plugin: higher ROI victim goes first",
+			wantFirst: "ns/exact",
+		},
+		{
+			name:      "JobOrder plugin returns equal: higher ROI victim goes first",
+			jobOrder:  func(_, _ interface{}) int { return 0 },
+			wantFirst: "ns/exact",
+		},
+		{
+			name:      "JobOrder plugin decides: its victim order wins over ROI",
+			jobOrder:  smallerJobFirst,
+			wantFirst: "ns/big",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeName := "n1"
+			preemptorJobID := api.JobID("ns/preemptor")
+			preemptor := testTask(preemptorJobID, "preemptor", nodeName, api.Pending, 100, 4000)
+			preemptorJob := api.NewJobInfo(preemptorJobID, preemptor)
+			preemptorJob.Queue = "q1"
+			preemptorJob.Priority = 100
+
+			newVictimJob := func(id api.JobID, name string, milliCPU float64, created time.Time) (*api.JobInfo, *api.TaskInfo) {
+				task := testTask(id, name, nodeName, api.Running, 10, milliCPU)
+				job := api.NewJobInfo(id, task)
+				job.Queue = "q1"
+				job.Priority = 10
+				job.Preemptable = true
+				job.MinAvailable = 1 // a single running task => WHOLE bundle only
+				job.CreationTimestamp = metav1.NewTime(created)
+				return job, task
+			}
+			now := time.Now()
+			bigJob, bigTask := newVictimJob("ns/big", "big", 8000, now)
+			exactJob, exactTask := newVictimJob("ns/exact", "exact", 4000, now.Add(-time.Hour))
+
+			tier := conf.Tier{Plugins: []conf.PluginOption{{Name: "test-preempt"}}}
+			if tc.jobOrder != nil {
+				tier.Plugins = append(tier.Plugins, conf.PluginOption{Name: "test-order", EnabledJobOrder: boolPtr(true)})
+			}
+			ssn := framework.OpenSession(cache.NewDefaultMockSchedulerCache("volcano"), []conf.Tier{tier}, nil)
+			origJobs, origQueues := ssn.Jobs, ssn.Queues
+			defer func() {
+				ssn.Jobs, ssn.Queues = origJobs, origQueues
+				framework.CloseSession(ssn)
+			}()
+			ssn.AddUnifiedEvictableFn("test-preempt", func(_ *api.EvictionContext, candidates []*api.TaskInfo) ([]*api.TaskInfo, int) {
+				return candidates, 1
+			})
+			if tc.jobOrder != nil {
+				ssn.AddJobOrderFn("test-order", tc.jobOrder)
+			}
+
+			ssn.Jobs = map[api.JobID]*api.JobInfo{
+				preemptorJobID: preemptorJob,
+				bigJob.UID:     bigJob,
+				exactJob.UID:   exactJob,
+			}
+			ssn.Queues = map[api.QueueID]*api.QueueInfo{"q1": {UID: "q1", Name: "q1"}}
+			ssn.RealNodesList = map[string][]*api.NodeInfo{"d1": {{
+				Name: nodeName,
+				Tasks: map[api.TaskID]*api.TaskInfo{
+					api.PodKey(bigTask.Pod):   bigTask,
+					api.PodKey(exactTask.Pod): exactTask,
+				},
+			}}}
+
+			action := New()
+			action.allowWholeBundle = true
+			pending := []*api.TaskInfo{preemptor}
+			bundles := action.selectDomainBundles(ssn, preemptorJob, pending, utils.SumInitResreq(pending), "d1")
+
+			if assert.Len(t, bundles, 2) {
+				assert.Equal(t, tc.wantFirst, bundles[0].Job.UID)
+			}
 		})
 	}
 }
